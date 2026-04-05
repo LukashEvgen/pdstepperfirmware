@@ -1,0 +1,1560 @@
+/*
+ * ============================================================
+ *  OLED SSD1306 дисплей для PD Stepper V1.1
+ *  128×64 px · I2C · адреса 0x3C
+ * ============================================================
+ *
+ *  Підключення до роз'єму J5 (поряд з AS5600):
+ *   J5 pin 1 — GND  → OLED GND
+ *   J5 pin 2 — 3V3  → OLED VCC
+ *   J5 pin 3 — SCL  → OLED SCL  (IO20)
+ *   J5 pin 4 — SDA  → OLED SDA  (IO21)
+ *
+ *  I2C адреси на шині:
+ *   AS5600 — 0x36
+ *   SSD1306 — 0x3C  (або 0x3D якщо перемичка на платі дисплею)
+ *
+ *  Бібліотеки (Library Manager):
+ *   - Adafruit SSD1306          (by Adafruit)
+ *   - Adafruit GFX Library      (by Adafruit, залежність)
+ *   - Adafruit BusIO            (by Adafruit, залежність)
+ *   - TMCStepper                (by teemuatlut)
+ *   - ArduinoJson               (by Benoit Blanchon)
+ *   - Wire                      (вбудована)
+ *   - Preferences               (вбудована)
+ *   - WebServer                 (вбудована)
+ *
+ *  Екрани дисплею (перемикаються кнопками):
+ *   BUT1 коротко → наступний екран
+ *   BUT1 довго   → ручна доза
+ *   BUT2 коротко → скинути несправність / підтвердити
+ *   BUT3 коротко → ввімк/вимк підсвітку
+ *
+ *  Екрани:
+ *   0 — ГОЛОВНИЙ:  час + статус помпи + прогрес
+ *   1 — ДОЗА:      об'єм / прогрес / залишилось мл
+ *   2 — СЕНСОРИ:   температура + VBUS + PG
+ *   3 — TMC2209:   струм + StallGuard + режим
+ *   4 — HALL:      кут AS5600 + аналогова стрілка
+ *   5 — СТАТИСТИКА: всього мл + доз + uptime
+ *   6 — НЕСПРАВНІСТЬ (автоматично при fault)
+ * ============================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <TMCStepper.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <time.h>
+#include <math.h>
+#include <ArduinoJson.h>
+
+// ── Версія прошивки ──────────────────────────────────────────
+#define FW_VERSION "1.2.0"
+
+// ── WiFi ─────────────────────────────────────────────────────
+const char* WIFI_SSID     = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+const char* NTP_SERVER    = "pool.ntp.org";
+const long  UTC_OFFSET    = 7200;
+
+// ── OLED ─────────────────────────────────────────────────────
+#define SCREEN_W        128
+#define SCREEN_H         64
+#define OLED_ADDR       0x3C
+#define OLED_RESET        -1   // скидання не використовується
+
+Adafruit_SSD1306 oled(SCREEN_W, SCREEN_H, &Wire, OLED_RESET);
+
+// ── Піни (PD Stepper V1.1) ───────────────────────────────────
+#define PIN_SDA         21
+#define PIN_SCL         20
+#define PIN_STEP         4
+#define PIN_DIR          5
+#define PIN_TMC_EN       6
+#define PIN_MS1          7
+#define PIN_MS2          8
+#define PIN_SPREAD       9
+#define PIN_PDN_UART    14
+#define PIN_DIAG        11
+#define PIN_BUT1        33
+#define PIN_BUT2        34
+#define PIN_BUT3        38
+#define PIN_LED1        13
+#define PIN_LED2        15
+#define PIN_CFG1        47
+#define PIN_CFG2        48
+#define PIN_CFG3        26
+#define PIN_NTC          3
+#define PIN_VBUS_SENSE  16
+
+// ── TMC2209 ──────────────────────────────────────────────────
+#define TMC_R_SENSE     0.11f
+#define TMC_ADDRESS     0b00
+#define TMC_BAUD        115200
+#define STEPS_PER_REV   200
+#define MICROSTEPS        8
+#define MICRO_PER_REV   (STEPS_PER_REV * MICROSTEPS)   // 1600
+
+HardwareSerial TMCSerial(1);
+TMC2209Stepper driver(&TMCSerial, TMC_R_SENSE, TMC_ADDRESS);
+
+// ── AS5600 ───────────────────────────────────────────────────
+#define AS5600_ADDR     0x36
+#define AS5600_REG_RAW  0x0C   // RAW ANGLE high byte
+
+uint16_t readAS5600() {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(AS5600_REG_RAW);
+  if (Wire.endTransmission(false) != 0) return 0;
+  Wire.requestFrom((uint8_t)AS5600_ADDR, (uint8_t)2);
+  if (Wire.available() < 2) return 0;
+  uint16_t hi = Wire.read();
+  uint16_t lo = Wire.read();
+  return ((hi & 0x0F) << 8) | lo;
+}
+
+// ── Конфігурація ─────────────────────────────────────────────
+struct Config {
+  float    mlPerRev;
+  uint16_t rmsCurrent;
+  uint32_t stepDelayUs;
+  uint8_t  microstepping;
+  uint8_t  pdVoltage;
+  bool     stealthChop;
+  uint8_t  oledBrightness;   // 0=dim, 1=normal, 2=bright
+  float    tankCapacityMl;   // ємність резервуара (мл), за замовчуванням 1000
+};
+
+Config cfg = {
+  .mlPerRev       = 1.0f,
+  .rmsCurrent     = 400,
+  .stepDelayUs    = 800,
+  .microstepping  = 8,
+  .pdVoltage      = 2,       // 12V
+  .stealthChop    = true,
+  .oledBrightness = 1,
+  .tankCapacityMl = 1000.0f
+};
+
+// ── Стан системи ─────────────────────────────────────────────
+struct PumpState {
+  bool     running;
+  int32_t  stepsTotal;
+  int32_t  stepsLeft;
+  float    targetMl;
+  uint32_t startMs;
+};
+
+struct Sensors {
+  float    tempC;
+  float    vbusV;
+  bool     pgOk;
+  uint16_t hallRaw;        // 0–4095
+  float    hallDeg;        // 0–360
+  int16_t  stallGuard;
+  bool     driverOk;
+};
+
+struct Stats {
+  float    totalMl;
+  uint32_t totalDoses;
+  uint32_t uptimeSec;
+  float    dispensedTodayMl;   // мл відпущено сьогодні
+  uint32_t dosesToday;         // доз сьогодні
+  float    liquidLevelMl;      // поточний рівень рідини (зменшується з кожною дозою)
+};
+
+// ── Калібрування ─────────────────────────────────────────────
+struct CalibState {
+  bool    active;
+  int32_t stepCount;
+};
+
+// ── Розклади ─────────────────────────────────────────────────
+#define MAX_SCHEDULES 8
+struct Schedule {
+  bool    used;
+  bool    enabled;
+  char    name[17];
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t daysMask;          // bit0=Mon..bit6=Sun; 0x7F = кожен день
+  float   volumeMl;
+  uint8_t repeatEveryDays;
+};
+
+PumpState  pump      = {};
+Sensors    sens      = {};
+Stats      stats     = {};
+CalibState calib     = {};
+Schedule   schedules[MAX_SCHEDULES] = {};
+char       nextDoseStr[6] = "--:--";
+
+bool      motorFault  = false;
+bool      pendingSave = false;
+String    faultReason = "";
+
+// ── Дисплей ──────────────────────────────────────────────────
+uint8_t  currentScreen  = 0;
+const    uint8_t NUM_SCREENS = 6;
+uint32_t screenEnterMs  = 0;
+bool     screenDirty    = true;
+uint32_t lastDrawMs     = 0;
+
+// Анімація помпи — пульсуючий піксель
+uint8_t  pumpAnimFrame  = 0;
+uint32_t pumpAnimMs     = 0;
+
+// ── Кнопки ───────────────────────────────────────────────────
+struct Btn { uint8_t pin; bool last; uint32_t pressAt; bool longFired; };
+Btn btn1 = {PIN_BUT1, HIGH, 0, false};
+Btn btn2 = {PIN_BUT2, HIGH, 0, false};
+Btn btn3 = {PIN_BUT3, HIGH, 0, false};
+enum BtnEv { EV_NONE, EV_SHORT, EV_LONG };
+
+BtnEv readBtn(Btn& b) {
+  bool cur = digitalRead(b.pin);
+  BtnEv ev = EV_NONE;
+  uint32_t now = millis();
+  if (cur == LOW && b.last == HIGH)               { b.pressAt = now; b.longFired = false; }
+  else if (cur == LOW && !b.longFired && now - b.pressAt > 700) { b.longFired = true; ev = EV_LONG; }
+  else if (cur == HIGH && b.last == LOW && !b.longFired && now - b.pressAt < 700) ev = EV_SHORT;
+  b.last = cur;
+  return ev;
+}
+
+// ── Час ──────────────────────────────────────────────────────
+uint8_t  clkH = 8, clkM = 0, clkS = 0;
+uint32_t clkBase = 0;
+
+// Forward declaration needed for updateClock()
+void updateNextDoseTime();
+
+void updateClock() {
+  uint32_t now = millis();
+  uint32_t el = (now - clkBase) / 1000;
+  if (el == 0) return;
+  clkBase += el * 1000;
+  uint8_t prevH = clkH;
+  uint32_t totalSec = (uint32_t)clkH * 3600 + clkM * 60 + clkS + el;
+  totalSec %= 86400;
+  clkH = totalSec / 3600;
+  clkM = (totalSec % 3600) / 60;
+  clkS = totalSec % 60;
+  // Скидання добових лічильників при переході через північ
+  if (prevH == 23 && clkH == 0) {
+    stats.dispensedTodayMl = 0.0f;
+    stats.dosesToday        = 0;
+    updateNextDoseTime();
+  }
+}
+
+// ── NVS ──────────────────────────────────────────────────────
+Preferences prefs;
+
+void saveConfig() {
+  prefs.putFloat ("mlRev",   cfg.mlPerRev);
+  prefs.putUShort("rmsCur",  cfg.rmsCurrent);
+  prefs.putUInt  ("stepUs",  cfg.stepDelayUs);
+  prefs.putUChar ("ustep",   cfg.microstepping);
+  prefs.putUChar ("pdVolt",  cfg.pdVoltage);
+  prefs.putBool  ("stlChp",  cfg.stealthChop);
+  prefs.putFloat ("totMl",   stats.totalMl);
+  prefs.putUInt  ("totDos",  stats.totalDoses);
+  prefs.putFloat ("tankCap", cfg.tankCapacityMl);
+  prefs.putFloat ("liqLvl",  stats.liquidLevelMl);
+}
+
+void loadConfig() {
+  cfg.mlPerRev        = prefs.getFloat ("mlRev",  1.0f);
+  cfg.rmsCurrent      = prefs.getUShort("rmsCur", 400);
+  cfg.stepDelayUs     = prefs.getUInt  ("stepUs", 800);
+  cfg.microstepping   = prefs.getUChar ("ustep",  8);
+  cfg.pdVoltage       = prefs.getUChar ("pdVolt", 2);
+  cfg.stealthChop     = prefs.getBool  ("stlChp", true);
+  stats.totalMl       = prefs.getFloat ("totMl",  0.0f);
+  stats.totalDoses    = prefs.getUInt  ("totDos", 0);
+  cfg.tankCapacityMl  = prefs.getFloat ("tankCap", 1000.0f);
+  stats.liquidLevelMl = prefs.getFloat ("liqLvl",  1000.0f);
+}
+
+// ── USB PD ───────────────────────────────────────────────────
+const float PD_VOLTS[] = {5.0f, 9.0f, 12.0f, 15.0f, 20.0f};
+const char* PD_LABELS[] = {"5V", "9V", "12V", "15V", "20V"};
+
+void setPDVoltage(uint8_t idx) {
+  idx = constrain(idx, 0, 4);
+  switch (idx) {
+    case 0: pinMode(PIN_CFG1,OUTPUT); digitalWrite(PIN_CFG1,HIGH); pinMode(PIN_CFG2,INPUT); pinMode(PIN_CFG3,INPUT); break;
+    case 1: pinMode(PIN_CFG1,OUTPUT); digitalWrite(PIN_CFG1,LOW); pinMode(PIN_CFG2,OUTPUT); digitalWrite(PIN_CFG2,LOW); pinMode(PIN_CFG3,OUTPUT); digitalWrite(PIN_CFG3,LOW); break;
+    case 2: pinMode(PIN_CFG1,OUTPUT); digitalWrite(PIN_CFG1,LOW); pinMode(PIN_CFG2,OUTPUT); digitalWrite(PIN_CFG2,LOW); pinMode(PIN_CFG3,OUTPUT); digitalWrite(PIN_CFG3,HIGH); break;
+    case 3: pinMode(PIN_CFG1,OUTPUT); digitalWrite(PIN_CFG1,LOW); pinMode(PIN_CFG2,OUTPUT); digitalWrite(PIN_CFG2,HIGH); pinMode(PIN_CFG3,OUTPUT); digitalWrite(PIN_CFG3,HIGH); break;
+    case 4: pinMode(PIN_CFG1,INPUT); pinMode(PIN_CFG2,INPUT); pinMode(PIN_CFG3,INPUT); break;
+  }
+  cfg.pdVoltage = idx;
+}
+
+// ── Помпа ────────────────────────────────────────────────────
+void startDose(float ml) {
+  if (pump.running || motorFault) return;
+  pump.targetMl   = ml;
+  pump.stepsTotal = (int32_t)(ml / cfg.mlPerRev * MICRO_PER_REV);
+  pump.stepsLeft  = pump.stepsTotal;
+  pump.running    = true;
+  pump.startMs    = millis();
+  digitalWrite(PIN_TMC_EN, LOW);
+  delayMicroseconds(100);
+  Serial.printf("[DOSE] %.2f мл · %d кроків\n", ml, pump.stepsTotal);
+  screenDirty = true;
+}
+
+void stopPump() {
+  pump.running   = false;
+  pump.stepsLeft = 0;
+  digitalWrite(PIN_TMC_EN, HIGH);
+  digitalWrite(PIN_STEP, LOW);
+  digitalWrite(PIN_LED1, LOW);
+  screenDirty = true;
+}
+
+void pumpTick() {
+  if (!pump.running) return;
+  if (!calib.active && pump.stepsLeft <= 0) return;
+  uint32_t now = micros();
+  static uint32_t lastStep = 0;
+  static bool     stepHigh = false;
+  if (now - lastStep < cfg.stepDelayUs) return;
+  lastStep = now;
+  stepHigh = !stepHigh;
+  digitalWrite(PIN_STEP, stepHigh);
+  if (stepHigh) {
+    if (calib.active) {
+      // Під час калібрування — рахуємо кроки, не декрементуємо дозу
+      calib.stepCount++;
+    } else {
+      pump.stepsLeft--;
+      if (pump.stepsLeft <= 0) {
+        stats.totalDoses++;
+        stats.totalMl += pump.targetMl;
+        stats.dispensedTodayMl += pump.targetMl;
+        stats.dosesToday++;
+        stats.liquidLevelMl = max(0.0f, stats.liquidLevelMl - pump.targetMl);
+        stopPump();
+        pendingSave = true;
+        Serial.printf("[DONE] Доза завершена. Всього: %.1f мл\n", stats.totalMl);
+      }
+    }
+  }
+}
+
+// ── Датчики ──────────────────────────────────────────────────
+void readSensors() {
+  // NTC — Steinhart-Hart
+  int raw = analogRead(PIN_NTC);
+  float v = raw * 3.3f / 4095.0f;
+  float r = 10000.0f * v / (3.3f - v);
+  float tk = 1.0f / (logf(r / 10000.0f) / 3950.0f + 1.0f / 298.15f);
+  sens.tempC = tk - 273.15f;
+
+  // VBUS дільник R11(20K)+R14(2.7K)
+  raw = analogRead(PIN_VBUS_SENSE);
+  sens.vbusV = (raw * 3.3f / 4095.0f) / (2.7f / 22.7f);
+
+  sens.pgOk = (digitalRead(PIN_DIAG) == LOW);  // DIAG LOW = OK
+
+  // AS5600
+  sens.hallRaw = readAS5600();
+  sens.hallDeg = sens.hallRaw * 360.0f / 4096.0f;
+
+  // TMC2209 StallGuard (по UART)
+  if (!driver.CRCerror()) {
+    sens.stallGuard = (int16_t)driver.SG_RESULT();
+    sens.driverOk   = true;
+  } else {
+    sens.driverOk = false;
+  }
+
+  // Захист: перегрів
+  if (sens.tempC > 45.0f && !motorFault) {
+    if (pump.running) stopPump();
+    motorFault  = true;
+    faultReason = "Перегрів " + String(sens.tempC, 0) + "C";
+    currentScreen = 6;
+    screenDirty   = true;
+    digitalWrite(PIN_LED2, HIGH);
+  }
+  // Захист: мала напруга
+  if (sens.vbusV < 4.0f && !motorFault) {
+    if (pump.running) stopPump();
+    motorFault  = true;
+    faultReason = "Низька напруга " + String(sens.vbusV, 1) + "V";
+    currentScreen = 6;
+    screenDirty   = true;
+    digitalWrite(PIN_LED2, HIGH);
+  }
+}
+
+// ── OLED яскравість ──────────────────────────────────────────
+void applyBrightness(uint8_t level) {
+  // SSD1306 команда Set Contrast: 0x81 + value
+  uint8_t contrast = (level == 0) ? 5 : (level == 1) ? 100 : 255;
+  oled.ssd1306_command(SSD1306_SETCONTRAST);
+  oled.ssd1306_command(contrast);
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ЕКРАНИ OLED
+// ═══════════════════════════════════════════════════════════
+
+// ── Допоміжні функції малювання ──────────────────────────────
+
+// Тонка горизонтальна лінія
+void hline(int y) { oled.drawFastHLine(0, y, 128, WHITE); }
+
+// Маленький жирний заголовок (6×8 пікселів × масштаб 1)
+void drawHeader(const char* left, const char* right) {
+  oled.setTextSize(1);
+  oled.setTextColor(WHITE);
+  oled.setCursor(0, 0);
+  oled.print(left);
+  if (right) {
+    int16_t x = 128 - strlen(right) * 6;
+    oled.setCursor(x, 0);
+    oled.print(right);
+  }
+  oled.drawFastHLine(0, 9, 128, WHITE);
+}
+
+// Велике число (масштаб 2) по центру рядка
+void drawBigNum(const char* str, int y) {
+  oled.setTextSize(2);
+  oled.setTextColor(WHITE);
+  int16_t x = (128 - (int)strlen(str) * 12) / 2;
+  if (x < 0) x = 0;
+  oled.setCursor(x, y);
+  oled.print(str);
+}
+
+// Прогрес-бар
+void drawProgressBar(int x, int y, int w, int h, float pct) {
+  oled.drawRect(x, y, w, h, WHITE);
+  int fill = (int)(constrain(pct, 0.0f, 1.0f) * (w - 2));
+  if (fill > 0) oled.fillRect(x + 1, y + 1, fill, h - 2, WHITE);
+}
+
+// Анімований «пульс» — 3 крапки що мерехтять
+void drawPulse(int x, int y, uint8_t frame) {
+  for (int i = 0; i < 3; i++) {
+    if ((frame / 4) % 3 == i)
+      oled.fillCircle(x + i * 7, y, 2, WHITE);
+    else
+      oled.drawCircle(x + i * 7, y, 2, WHITE);
+  }
+}
+
+// Мала стрілка-індикатор напрямку
+void drawArrow(int x, int y, bool up) {
+  if (up) {
+    oled.drawPixel(x+2, y,   WHITE);
+    oled.drawPixel(x+1, y+1, WHITE);
+    oled.drawPixel(x+2, y+1, WHITE);
+    oled.drawPixel(x+3, y+1, WHITE);
+    oled.drawFastVLine(x+2, y+2, 4, WHITE);
+  } else {
+    oled.drawFastVLine(x+2, y,   4, WHITE);
+    oled.drawPixel(x+1, y+4, WHITE);
+    oled.drawPixel(x+2, y+4, WHITE);
+    oled.drawPixel(x+3, y+4, WHITE);
+    oled.drawPixel(x+2, y+5, WHITE);
+  }
+}
+
+// ── Екран 0: ГОЛОВНИЙ ─────────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ 08:23        READY           │  ← рядок 0-9
+//  ├──────────────────────────────┤
+//  │        14:32:05              │  ← великий час
+//  │                              │
+//  │ ▓▓▓▓▓▓▓▓▓░░░░  2.4 мл       │  ← прогрес + доза
+//  │ ● ● ●  24.1°C  12.0V        │  ← датчики
+//  └──────────────────────────────┘
+void drawScreenMain() {
+  char tbuf[9]; snprintf(tbuf, 9, "%02d:%02d:%02d", clkH, clkM, clkS);
+  const char* statusStr = motorFault ? "FAULT" :
+                          pump.running ? "PUMP" : "READY";
+
+  drawHeader(tbuf, statusStr);
+
+  // Великий час — по центру
+  char hmbuf[6]; snprintf(hmbuf, 6, "%02d:%02d", clkH, clkM);
+  drawBigNum(hmbuf, 13);
+
+  // Секунди маленько справа
+  char sbuf[3]; snprintf(sbuf, 3, "%02d", clkS);
+  oled.setTextSize(1);
+  oled.setCursor(102, 21);
+  oled.print(sbuf);
+
+  // Прогрес-бар дози
+  float pct = (pump.stepsTotal > 0) ?
+              1.0f - (float)pump.stepsLeft / pump.stepsTotal : 0.0f;
+  drawProgressBar(0, 35, 80, 8, pct);
+
+  // мл у дозі
+  oled.setTextSize(1);
+  oled.setCursor(84, 36);
+  if (pump.running) {
+    char mbuf[8];
+    float mlLeft = (float)pump.stepsLeft / MICRO_PER_REV * cfg.mlPerRev;
+    snprintf(mbuf, 8, "%.1fml", mlLeft);
+    oled.print(mbuf);
+  } else {
+    oled.print("--.-ml");
+  }
+
+  // Нижній рядок: анімація + темп + VBUS
+  if (pump.running) {
+    drawPulse(2, 56, pumpAnimFrame);
+  } else {
+    // Крапка статусу — горить якщо ready
+    oled.fillCircle(4, 56, 2, WHITE);
+  }
+
+  char tmpbuf[8]; snprintf(tmpbuf, 8, "%.1fC", sens.tempC);
+  char vbuf[7];   snprintf(vbuf,   7, "%.1fV", sens.vbusV);
+  oled.setTextSize(1);
+  oled.setCursor(18, 52);
+  oled.print(tmpbuf);
+  oled.setCursor(76, 52);
+  oled.print(vbuf);
+
+  // Індикатор поточного екрану (6 крапок знизу справа)
+  for (int i = 0; i < NUM_SCREENS; i++) {
+    if (i == currentScreen) oled.fillRect(108 + i*4, 61, 3, 3, WHITE);
+    else                    oled.drawRect(108 + i*4, 61, 3, 3, WHITE);
+  }
+}
+
+// ── Екран 1: ДОЗА ─────────────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ DOSE         2.40 ml         │
+//  ├──────────────────────────────┤
+//  │ ████████████████░░░░  78%    │
+//  │                              │
+//  │ ЗАЛИШИЛОСЬ:  0.52 ml         │
+//  │ ЧАС:         00:04           │
+//  └──────────────────────────────┘
+void drawScreenDose() {
+  char dsbuf[10]; snprintf(dsbuf, 10, "%.2fml", pump.targetMl);
+  drawHeader("DOSE", dsbuf);
+
+  float pct = (pump.stepsTotal > 0) ?
+              1.0f - (float)pump.stepsLeft / pump.stepsTotal : 0.0f;
+  drawProgressBar(0, 13, 128, 10, pct);
+
+  char pctbuf[5]; snprintf(pctbuf, 5, "%d%%", (int)(pct * 100));
+  oled.setTextSize(1);
+  oled.setCursor(108, 14);
+  oled.print(pctbuf);
+
+  // Велике «залишилось»
+  float mlLeft = (float)pump.stepsLeft / MICRO_PER_REV * cfg.mlPerRev;
+  char mlbuf[8]; snprintf(mlbuf, 8, "%.2f", mlLeft);
+  drawBigNum(mlbuf, 26);
+  oled.setTextSize(1);
+  oled.setCursor(0, 28);
+  oled.print("ml");
+
+  // Час виконання
+  uint32_t elapsed = pump.running ? (millis() - pump.startMs) / 1000 : 0;
+  char timebuf[6]; snprintf(timebuf, 6, "%02d:%02d",
+                            (uint8_t)(elapsed / 60), (uint8_t)(elapsed % 60));
+  oled.setTextSize(1);
+  oled.setCursor(0, 52);
+  oled.print("time ");
+  oled.print(timebuf);
+
+  // Кроків залишилось
+  oled.setCursor(72, 52);
+  char stbuf[14]; snprintf(stbuf, sizeof(stbuf), "%dstep", pump.stepsLeft);
+  oled.print(stbuf);
+
+  if (pump.running) drawPulse(54, 56, pumpAnimFrame);
+}
+
+// ── Екран 2: СЕНСОРИ ──────────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ SENSORS      OK              │
+//  ├──────────────────────────────┤
+//  │ TEMP  24.3°C  ████████░░     │
+//  │                              │
+//  │ VBUS  12.1V   ████████████   │
+//  │                              │
+//  │ PG    OK      HALL  180.5°   │
+//  └──────────────────────────────┘
+void drawScreenSensors() {
+  const char* pgStr = sens.pgOk ? "OK" : "ERR";
+  drawHeader("SENSORS", pgStr);
+
+  // TEMP
+  oled.setTextSize(1);
+  oled.setCursor(0, 12);
+  oled.print("TEMP");
+  char tbuf[8]; snprintf(tbuf, 8, "%.1f\xf8""C", sens.tempC);
+  oled.setCursor(30, 12);
+  oled.print(tbuf);
+  drawProgressBar(80, 12, 46, 7, constrain(sens.tempC / 50.0f, 0.0f, 1.0f));
+
+  oled.drawFastHLine(0, 22, 128, WHITE);
+
+  // VBUS
+  oled.setCursor(0, 25);
+  oled.print("VBUS");
+  char vbuf[7]; snprintf(vbuf, 7, "%.1fV", sens.vbusV);
+  oled.setCursor(30, 25);
+  oled.print(vbuf);
+  drawProgressBar(80, 25, 46, 7, constrain(sens.vbusV / 24.0f, 0.0f, 1.0f));
+
+  oled.drawFastHLine(0, 35, 128, WHITE);
+
+  // PG + Hall
+  oled.setCursor(0, 38);
+  oled.print("PG ");
+  oled.print(pgStr);
+
+  oled.setCursor(64, 38);
+  oled.print("HALL");
+  char hbuf[8]; snprintf(hbuf, 8, "%.1f\xf8", sens.hallDeg);
+  oled.setCursor(90, 38);
+  oled.print(hbuf);
+
+  oled.drawFastHLine(0, 48, 128, WHITE);
+
+  // Мала аналогова "стрілка" для Hall
+  // Невеликий циферблат 20px діаметром
+  int cx = 16, cy = 57;
+  oled.drawCircle(cx, cy, 7, WHITE);
+  float rad = (sens.hallDeg - 90.0f) * M_PI / 180.0f;
+  int ex = cx + (int)(cosf(rad) * 5.0f);
+  int ey = cy + (int)(sinf(rad) * 5.0f);
+  oled.drawLine(cx, cy, ex, ey, WHITE);
+
+  oled.setCursor(28, 52);
+  char rawbuf[12]; snprintf(rawbuf, 12, "raw: %4d", sens.hallRaw);
+  oled.print(rawbuf);
+}
+
+// ── Екран 3: TMC2209 ──────────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ TMC2209    StealthChop       │
+//  ├──────────────────────────────┤
+//  │ RMS   400mA  ████████░░      │
+//  │ SG    512    ████████████    │
+//  │ STEP  800us  1/8 micro       │
+//  │ ml/r  1.000  DIAG OK         │
+//  └──────────────────────────────┘
+void drawScreenTMC() {
+  const char* modeStr = cfg.stealthChop ? "Stealth" : "Spread";
+  drawHeader("TMC2209", modeStr);
+
+  oled.setTextSize(1);
+
+  // RMS Current
+  oled.setCursor(0, 12);
+  oled.print("RMS");
+  char curbuf[8]; snprintf(curbuf, 8, "%4dmA", cfg.rmsCurrent);
+  oled.setCursor(22, 12);
+  oled.print(curbuf);
+  drawProgressBar(76, 12, 50, 7, constrain((float)cfg.rmsCurrent / 2000.0f, 0.0f, 1.0f));
+
+  // StallGuard
+  oled.setCursor(0, 22);
+  oled.print("SG");
+  char sgbuf[6]; snprintf(sgbuf, 6, "%5d", sens.stallGuard);
+  oled.setCursor(22, 22);
+  oled.print(sgbuf);
+  drawProgressBar(76, 22, 50, 7, constrain((float)sens.stallGuard / 1023.0f, 0.0f, 1.0f));
+
+  oled.drawFastHLine(0, 32, 128, WHITE);
+
+  // Затримка кроку
+  oled.setCursor(0, 35);
+  oled.print("STEP");
+  char spdbuf[8]; snprintf(spdbuf, 8, "%4dus", cfg.stepDelayUs);
+  oled.setCursor(28, 35);
+  oled.print(spdbuf);
+
+  // Мікрокроки
+  char msbuf[5]; snprintf(msbuf, 5, "1/%d", cfg.microstepping);
+  oled.setCursor(80, 35);
+  oled.print(msbuf);
+
+  // мл/оберт
+  oled.setCursor(0, 45);
+  oled.print("ml/r");
+  char mlrbuf[7]; snprintf(mlrbuf, 7, "%.3f", cfg.mlPerRev);
+  oled.setCursor(28, 45);
+  oled.print(mlrbuf);
+
+  // DIAG
+  oled.setCursor(80, 45);
+  oled.print(sens.driverOk ? "drv OK" : "drv ERR");
+
+  oled.drawFastHLine(0, 55, 128, WHITE);
+
+  // Напруга PD
+  oled.setCursor(0, 57);
+  oled.print("PD:");
+  oled.print(PD_LABELS[cfg.pdVoltage]);
+  oled.print("  VBUS:");
+  char vb[5]; snprintf(vb, 5, "%.1f", sens.vbusV);
+  oled.print(vb);
+}
+
+// ── Екран 4: HALL / AS5600 ────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ AS5600       180.5°          │
+//  ├──────────────────────────────┤
+//  │                              │
+//  │         великий циферблат    │
+//  │                              │
+//  │ raw: 2048   обертів: 1.25    │
+//  └──────────────────────────────┘
+void drawScreenHall() {
+  char degbuf[8]; snprintf(degbuf, 8, "%.1f\xf8", sens.hallDeg);
+  drawHeader("AS5600", degbuf);
+
+  // Великий циферблат 24px радіус
+  int cx = 34, cy = 38;
+  int cr = 22;
+  oled.drawCircle(cx, cy, cr, WHITE);
+  // Позначки на 0, 90, 180, 270
+  for (int a = 0; a < 360; a += 90) {
+    float r = a * M_PI / 180.0f;
+    int tx = cx + (int)(cosf(r) * (cr - 3));
+    int ty = cy + (int)(sinf(r) * (cr - 3));
+    oled.fillCircle(tx, ty, 1, WHITE);
+  }
+  // Стрілка
+  float rad = (sens.hallDeg - 90.0f) * M_PI / 180.0f;
+  int ex = cx + (int)(cosf(rad) * (cr - 3));
+  int ey = cy + (int)(sinf(rad) * (cr - 3));
+  oled.drawLine(cx, cy, ex, ey, WHITE);
+  oled.fillCircle(cx, cy, 2, WHITE);
+
+  // Числові дані справа
+  oled.setTextSize(1);
+  oled.setCursor(72, 13);
+  oled.print("raw:");
+  char rawbuf[5]; snprintf(rawbuf, 5, "%4d", sens.hallRaw);
+  oled.setCursor(72, 22);
+  oled.print(rawbuf);
+
+  oled.setCursor(72, 33);
+  oled.print("deg:");
+  oled.setCursor(72, 42);
+  oled.print(degbuf);
+
+  // Підрахунок кількості повних обертів від старту
+  static float totalRevs = 0.0f;
+  static uint16_t lastHall = 0;
+  static bool hallInit = false;
+  if (!hallInit) { lastHall = sens.hallRaw; hallInit = true; }
+  int16_t delta = (int16_t)sens.hallRaw - (int16_t)lastHall;
+  if (delta > 2048)  delta -= 4096;
+  if (delta < -2048) delta += 4096;
+  totalRevs += (float)delta / 4096.0f;
+  lastHall = sens.hallRaw;
+
+  oled.setCursor(72, 53);
+  oled.print("rev:");
+  char revbuf[7]; snprintf(revbuf, 7, "%.2f", totalRevs);
+  oled.setCursor(96, 53);
+  oled.print(revbuf);
+
+  // Нижній рядок
+  oled.setCursor(0, 56);
+  char rawdeg[10]; snprintf(rawdeg, 10, "raw %4d", sens.hallRaw);
+  oled.print(rawdeg);
+}
+
+// ── Екран 5: СТАТИСТИКА ───────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ STATS        08:23           │
+//  ├──────────────────────────────┤
+//  │   TOTAL                      │
+//  │   12.40 ml                   │
+//  │   15 doses                   │
+//  │   uptime  1h 23m             │
+//  └──────────────────────────────┘
+void drawScreenStats() {
+  char tbuf[6]; snprintf(tbuf, 6, "%02d:%02d", clkH, clkM);
+  drawHeader("STATS", tbuf);
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 12);
+  oled.print("total dosed:");
+
+  // Великий об'єм
+  char mlbuf[8]; snprintf(mlbuf, 8, "%.2f", stats.totalMl);
+  drawBigNum(mlbuf, 20);
+  oled.setTextSize(1);
+  oled.setCursor(106, 26);
+  oled.print("ml");
+
+  oled.drawFastHLine(0, 36, 128, WHITE);
+
+  // Дози та час
+  oled.setCursor(0, 39);
+  char dosebuf[12]; snprintf(dosebuf, 12, "doses: %u", stats.totalDoses);
+  oled.print(dosebuf);
+
+  oled.setCursor(0, 49);
+  uint32_t up = stats.uptimeSec;
+  char upbuf[16]; snprintf(upbuf, 16, "up: %uh %02um", up/3600, (up%3600)/60);
+  oled.print(upbuf);
+
+  oled.setCursor(0, 57);
+  char mlrbuf[20]; snprintf(mlrbuf, 20, "ml/rev: %.3f", cfg.mlPerRev);
+  oled.print(mlrbuf);
+}
+
+// ── Екран 6: НЕСПРАВНІСТЬ ─────────────────────────────────────
+//
+//  ┌──────────────────────────────┐
+//  │ ! FAULT !                    │
+//  ├──────────────────────────────┤
+//  │                              │
+//  │  Перегрів 47C                │
+//  │                              │
+//  │  BUT2 — скинути              │
+//  └──────────────────────────────┘
+void drawScreenFault() {
+  // Рамка що мерехтить
+  static bool faultBlink = false;
+  static uint32_t faultBlinkMs = 0;
+  if (millis() - faultBlinkMs > 400) { faultBlink = !faultBlink; faultBlinkMs = millis(); }
+
+  if (faultBlink) oled.drawRect(0, 0, 128, 64, WHITE);
+
+  oled.setTextSize(2);
+  oled.setTextColor(WHITE);
+  oled.setCursor(16, 4);
+  oled.print("! FAULT !");
+
+  oled.drawFastHLine(0, 21, 128, WHITE);
+
+  oled.setTextSize(1);
+  // Обрізаємо рядок якщо довгий
+  String fr = faultReason;
+  if (fr.length() > 20) fr = fr.substring(0, 20);
+  int16_t fx = (128 - fr.length() * 6) / 2;
+  oled.setCursor(max(0, (int)fx), 26);
+  oled.print(fr);
+
+  oled.drawFastHLine(0, 42, 128, WHITE);
+  oled.setCursor(10, 46);
+  oled.print("BUT2 = reset fault");
+
+  oled.setCursor(10, 56);
+  oled.print("motor disabled");
+}
+
+// ── Головна функція малювання ─────────────────────────────────
+void drawOLED() {
+  oled.clearDisplay();
+
+  switch (currentScreen) {
+    case 0: drawScreenMain();    break;
+    case 1: drawScreenDose();    break;
+    case 2: drawScreenSensors(); break;
+    case 3: drawScreenTMC();     break;
+    case 4: drawScreenHall();    break;
+    case 5: drawScreenStats();   break;
+    case 6: drawScreenFault();   break;
+  }
+
+  oled.display();
+  screenDirty = false;
+}
+
+// ── Розклади NVS ─────────────────────────────────────────────
+
+void saveSchedules() {
+  char key[12];
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    Schedule& s = schedules[i];
+    snprintf(key, 12, "sc%d_ok", i); prefs.putBool(key, s.used);
+    if (!s.used) continue;
+    snprintf(key, 12, "sc%d_en", i); prefs.putBool(key,   s.enabled);
+    snprintf(key, 12, "sc%d_nm", i); prefs.putString(key, s.name);
+    snprintf(key, 12, "sc%d_h",  i); prefs.putUChar(key,  s.hour);
+    snprintf(key, 12, "sc%d_m",  i); prefs.putUChar(key,  s.minute);
+    snprintf(key, 12, "sc%d_dy", i); prefs.putUChar(key,  s.daysMask);
+    snprintf(key, 12, "sc%d_vl", i); prefs.putFloat(key,  s.volumeMl);
+    snprintf(key, 12, "sc%d_rd", i); prefs.putUChar(key,  s.repeatEveryDays);
+  }
+}
+
+void loadSchedules() {
+  char key[12];
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    snprintf(key, 12, "sc%d_ok", i);
+    schedules[i].used = prefs.getBool(key, false);
+    if (!schedules[i].used) continue;
+    snprintf(key, 12, "sc%d_en", i); schedules[i].enabled = prefs.getBool(key, true);
+    snprintf(key, 12, "sc%d_nm", i); { String nm = prefs.getString(key, "Schedule"); strlcpy(schedules[i].name, nm.c_str(), 17); }
+    snprintf(key, 12, "sc%d_h",  i); schedules[i].hour   = prefs.getUChar(key, 8);
+    snprintf(key, 12, "sc%d_m",  i); schedules[i].minute = prefs.getUChar(key, 0);
+    snprintf(key, 12, "sc%d_dy", i); schedules[i].daysMask        = prefs.getUChar(key, 0x7F);
+    snprintf(key, 12, "sc%d_vl", i); schedules[i].volumeMl        = prefs.getFloat(key,  1.0f);
+    snprintf(key, 12, "sc%d_rd", i); schedules[i].repeatEveryDays = prefs.getUChar(key, 1);
+  }
+}
+
+void updateNextDoseTime() {
+  int bestDiff = -1;
+  snprintf(nextDoseStr, 6, "--:--");
+  int nowMin = clkH * 60 + clkM;
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    if (!schedules[i].used || !schedules[i].enabled) continue;
+    int schMin = schedules[i].hour * 60 + schedules[i].minute;
+    int diff = schMin - nowMin;
+    if (diff < 0) diff += 1440;
+    if (bestDiff < 0 || diff < bestDiff) {
+      bestDiff = diff;
+      snprintf(nextDoseStr, 6, "%02d:%02d", schedules[i].hour, schedules[i].minute);
+    }
+  }
+}
+
+void checkSchedules() {
+  int todayDow = 0;
+  struct tm ti;
+  if (getLocalTime(&ti, 50)) todayDow = (ti.tm_wday + 6) % 7; // 0=Mon
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    if (!schedules[i].used || !schedules[i].enabled) continue;
+    if (schedules[i].hour != clkH || schedules[i].minute != clkM) continue;
+    if (schedules[i].daysMask != 0 && !(schedules[i].daysMask & (1 << todayDow))) continue;
+    if (!pump.running && !motorFault && !calib.active) {
+      startDose(schedules[i].volumeMl);
+      Serial.printf("[SCHED] Доза %.1fml по розкладу %d\n", schedules[i].volumeMl, i);
+    }
+    break;
+  }
+  updateNextDoseTime();
+}
+
+// ── WebServer ────────────────────────────────────────────────
+WebServer server(80);
+
+// ── Старий HTML UI (зворотна сумісність) ────────────────────
+void handleRoot() {
+  char tbuf[6]; snprintf(tbuf, 6, "%02d:%02d", clkH, clkM);
+  const char* screenNames[] = {"Головний","Доза","Сенсори","TMC2209","Hall","Статистика","Fault"};
+
+  String h = "<!DOCTYPE html><html lang='uk'><head>"
+    "<meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>PD Stepper</title>"
+    "<style>"
+    "body{background:#08100e;color:#c0e8d8;font-family:monospace;padding:14px;font-size:13px}"
+    "h1{color:#00d890;font-size:.9rem;letter-spacing:.2em;font-weight:400;margin-bottom:14px}"
+    ".g{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}"
+    ".c{background:#0f1a16;border:1px solid #1a2e28;border-radius:8px;padding:10px}"
+    ".v{font-size:1.4rem;color:#00d890;font-weight:500;margin:3px 0}"
+    ".l{font-size:9px;color:#2a5040;letter-spacing:.1em;text-transform:uppercase}"
+    "button{background:#052010;color:#00d890;border:1px solid #0d3018;border-radius:7px;padding:8px 14px;cursor:pointer;font-size:12px;margin:4px}"
+    "button:hover{background:#082818}"
+    ".fault{background:#180404;border:1px solid #401010;border-radius:8px;padding:10px;color:#ff6060;margin-bottom:10px}"
+    ".scrn{display:inline-block;padding:4px 8px;background:#0f1a16;border:1px solid #1a2e28;border-radius:5px;margin:3px;font-size:11px;cursor:pointer;color:#2a8060}"
+    ".scrn.cur{border-color:#00d890;color:#00d890}"
+    "</style></head><body>"
+    "<h1>PD STEPPER · DOSING</h1>";
+
+  if (motorFault) {
+    h += "<div class='fault'>&#9888; " + faultReason + " "
+         "<form style='display:inline' method='POST' action='/reset'>"
+         "<button type='submit'>скинути</button></form></div>";
+  }
+
+  h += "<div class='g'>";
+  h += "<div class='c'><div class='l'>час</div><div class='v'>" + String(tbuf) + "</div></div>";
+  String st = pump.running ? "PUMPING" : (motorFault ? "FAULT" : "READY");
+  h += "<div class='c'><div class='l'>статус</div><div class='v'>" + st + "</div></div>";
+  h += "<div class='c'><div class='l'>температура</div><div class='v'>" + String(sens.tempC,1) + " °C</div></div>";
+  h += "<div class='c'><div class='l'>VBUS</div><div class='v'>" + String(sens.vbusV,1) + " V</div></div>";
+  h += "<div class='c'><div class='l'>всього мл</div><div class='v'>" + String(stats.totalMl,2) + "</div></div>";
+  h += "<div class='c'><div class='l'>доз</div><div class='v'>" + String(stats.totalDoses) + "</div></div>";
+  h += "</div>";
+
+  h += "<div style='margin-bottom:10px'>";
+  for (int i = 0; i < 7; i++) {
+    h += "<span class='scrn" + String(i==currentScreen?" cur":"") + "' "
+         "onclick=\"fetch('/screen?n=" + String(i) + "').then(()=>location.reload())\">"
+         + screenNames[i] + "</span>";
+  }
+  h += "</div>";
+
+  h += "<div style='display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px'>"
+       "<form method='POST' action='/dose' style='display:flex;gap:6px;align-items:center'>"
+       "<input type='number' name='ml' value='2.0' step='0.5' min='0.1' max='50' "
+       "style='background:#0f1a16;border:1px solid #1a2e28;color:#c0e8d8;border-radius:6px;padding:7px;width:70px;font-size:12px'>"
+       "<button type='submit'>&#9654; Доза</button></form>"
+       "<form method='POST' action='/stop'><button type='submit'>&#9632; Стоп</button></form>"
+       "</div>";
+
+  h += "<div style='font-size:10px;color:#1a4030;margin-top:8px'>"
+       + WiFi.localIP().toString() + " &middot; uptime " + String(stats.uptimeSec/60) + "m"
+       + " &middot; OLED: екран " + String(currentScreen+1) + "/7</div>";
+
+  h += "<script>setTimeout(()=>location.reload(),6000)</script></body></html>";
+  server.send(200, "text/html; charset=utf-8", h);
+}
+
+void handleDose() {
+  if (server.hasArg("ml")) {
+    float ml = server.arg("ml").toFloat();
+    if (ml > 0.05f && !motorFault) startDose(ml);
+  }
+  server.sendHeader("Location", "/"); server.send(302);
+}
+
+void handleStop()        { stopPump(); server.sendHeader("Location","/"); server.send(302); }
+void handleReset()       { motorFault=false; faultReason=""; currentScreen=0; digitalWrite(PIN_LED2,LOW); screenDirty=true; server.sendHeader("Location","/"); server.send(302); }
+void handleScreenSwitch(){ if (server.hasArg("n")) { currentScreen=constrain(server.arg("n").toInt(),0,6); screenDirty=true; } server.send(200,"text/plain","ok"); }
+
+void handleApi() {
+  String j = "{\"pump\":"+String(pump.running?"true":"false")+","
+    "\"ml_left\":"+String((float)pump.stepsLeft/MICRO_PER_REV*cfg.mlPerRev,3)+","
+    "\"temp_c\":"+String(sens.tempC,2)+","
+    "\"vbus_v\":"+String(sens.vbusV,2)+","
+    "\"hall_deg\":"+String(sens.hallDeg,2)+","
+    "\"sg\":"+String(sens.stallGuard)+","
+    "\"total_ml\":"+String(stats.totalMl,3)+","
+    "\"doses\":"+String(stats.totalDoses)+","
+    "\"fault\":"+String(motorFault?"true":"false")+","
+    "\"screen\":"+String(currentScreen)+"}";
+  server.send(200, "application/json", j);
+}
+
+// ── REST API v2 (Flutter) ─────────────────────────────────────
+
+void addCORSHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+void sendJson(int code, const String& json) {
+  addCORSHeaders();
+  server.send(code, "application/json", json);
+}
+
+void handleApiStatus() {
+  float liqPct = (cfg.tankCapacityMl > 0)
+    ? constrain(stats.liquidLevelMl / cfg.tankCapacityMl * 100.0f, 0.0f, 100.0f)
+    : 0.0f;
+  const char* st = motorFault ? "error" : (pump.running || calib.active) ? "running" : "idle";
+  String j = "{\"state\":\""; j += st;
+  j += "\",\"liquid_level\":"     + String(liqPct, 1);
+  j += ",\"dispensed_today_ml\":" + String(stats.dispensedTodayMl, 2);
+  j += ",\"dispensed_total_ml\":" + String(stats.totalMl, 2);
+  j += ",\"doses_today\":"        + String(stats.dosesToday);
+  j += ",\"next_dose_time\":\""   + String(nextDoseStr) + "\"";
+  j += ",\"firmware\":\""         + String(FW_VERSION) + "\"";
+  j += ",\"rssi\":"               + String(WiFi.RSSI());
+  j += "}";
+  sendJson(200, j);
+}
+
+void handleApiDoseStart() {
+  if (motorFault)   { sendJson(409, "{\"error\":\"fault\"}"); return; }
+  if (pump.running) { sendJson(409, "{\"error\":\"already running\"}"); return; }
+  if (calib.active) { sendJson(409, "{\"error\":\"calibrating\"}"); return; }
+  StaticJsonDocument<64> doc;
+  if (deserializeJson(doc, server.arg("plain"))) { sendJson(400, "{\"error\":\"bad json\"}"); return; }
+  float ml = doc["volume_ml"] | 0.0f;
+  if (ml < 0.05f) { sendJson(400, "{\"error\":\"volume_ml too small\"}"); return; }
+  startDose(ml);
+  sendJson(200, "{\"ok\":true}");
+}
+
+void handleApiDoseStop() {
+  stopPump();
+  calib.active = false;
+  sendJson(200, "{\"ok\":true}");
+}
+
+void handleApiCalibrateStart() {
+  if (motorFault)   { sendJson(409, "{\"error\":\"fault\"}"); return; }
+  if (pump.running) { sendJson(409, "{\"error\":\"already running\"}"); return; }
+  calib.active    = true;
+  calib.stepCount = 0;
+  pump.running    = true;
+  pump.stepsLeft  = 0;
+  pump.startMs    = millis();
+  digitalWrite(PIN_TMC_EN, LOW);
+  delayMicroseconds(100);
+  sendJson(200, "{\"ok\":true}");
+}
+
+void handleApiCalibrateSet() {
+  if (!calib.active) { sendJson(400, "{\"error\":\"not calibrating\"}"); return; }
+  StaticJsonDocument<64> doc;
+  if (deserializeJson(doc, server.arg("plain"))) { sendJson(400, "{\"error\":\"bad json\"}"); return; }
+  float actualMl = doc["actual_ml"] | 0.0f;
+  if (actualMl < 0.05f || calib.stepCount == 0) { sendJson(400, "{\"error\":\"invalid data\"}"); return; }
+  cfg.mlPerRev = actualMl / ((float)calib.stepCount / MICRO_PER_REV);
+  stopPump();
+  calib.active = false;
+  pendingSave  = true;
+  sendJson(200, "{\"ok\":true,\"ml_per_rev\":" + String(cfg.mlPerRev, 4) + "}");
+}
+
+void handleApiDeviceInfo() {
+  String j = "{\"firmware\":\"" + String(FW_VERSION) + "\"";
+  j += ",\"rssi\":"    + String(WiFi.RSSI());
+  j += ",\"ip\":\""   + WiFi.localIP().toString() + "\"";
+  j += ",\"uptime\":" + String(stats.uptimeSec);
+  j += "}";
+  sendJson(200, j);
+}
+
+void handleApiResetLiquid() {
+  stats.liquidLevelMl = cfg.tankCapacityMl;
+  pendingSave = true;
+  sendJson(200, "{\"ok\":true}");
+}
+
+// ── Schedules helpers ────────────────────────────────────────
+
+String scheduleToJson(int i) {
+  Schedule& s = schedules[i];
+  String daysArr = "[";
+  bool first = true;
+  for (int d = 0; d < 7; d++) {
+    if (s.daysMask & (1 << d)) {
+      if (!first) daysArr += ",";
+      daysArr += String(d + 1);
+      first = false;
+    }
+  }
+  daysArr += "]";
+  String j = "{\"id\":\"" + String(i) + "\"";
+  j += ",\"name\":\""    + String(s.name) + "\"";
+  j += ",\"time\":{\"hour\":" + String(s.hour) + ",\"minute\":" + String(s.minute) + "}";
+  j += ",\"volume_ml\":" + String(s.volumeMl, 2);
+  j += ",\"days\":"      + daysArr;
+  j += ",\"repeat_every_days\":" + String(s.repeatEveryDays);
+  j += ",\"enabled\":"   + String(s.enabled ? "true" : "false");
+  j += "}";
+  return j;
+}
+
+void applyScheduleJson(int i, JsonDocument& doc) {
+  Schedule& s = schedules[i];
+  if (doc.containsKey("enabled"))           s.enabled = doc["enabled"].as<bool>();
+  if (doc.containsKey("name"))              strlcpy(s.name, doc["name"] | "", 17);
+  if (doc.containsKey("volume_ml"))         s.volumeMl = doc["volume_ml"].as<float>();
+  if (doc.containsKey("repeat_every_days")) s.repeatEveryDays = doc["repeat_every_days"].as<uint8_t>();
+  JsonObject t = doc["time"];
+  if (!t.isNull()) {
+    if (t.containsKey("hour"))   s.hour   = t["hour"].as<uint8_t>();
+    if (t.containsKey("minute")) s.minute = t["minute"].as<uint8_t>();
+  }
+  if (doc.containsKey("days")) {
+    JsonArray days = doc["days"].as<JsonArray>();
+    if (days.size() == 0) {
+      s.daysMask = 0x7F;
+    } else {
+      s.daysMask = 0;
+      for (JsonVariant v : days) {
+        int d = v.as<int>();
+        if (d >= 1 && d <= 7) s.daysMask |= (1 << (d - 1));
+      }
+    }
+  }
+}
+
+void handleApiSchedulesGet() {
+  String j = "{\"schedules\":[";
+  bool first = true;
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    if (!schedules[i].used) continue;
+    if (!first) j += ",";
+    j += scheduleToJson(i);
+    first = false;
+  }
+  j += "]}";
+  sendJson(200, j);
+}
+
+void handleApiSchedulesPost() {
+  int slot = -1;
+  for (int i = 0; i < MAX_SCHEDULES; i++) {
+    if (!schedules[i].used) { slot = i; break; }
+  }
+  if (slot < 0) { sendJson(507, "{\"error\":\"max schedules reached\"}"); return; }
+  StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, server.arg("plain"))) { sendJson(400, "{\"error\":\"bad json\"}"); return; }
+  schedules[slot] = {};
+  schedules[slot].used             = true;
+  schedules[slot].enabled          = true;
+  schedules[slot].daysMask         = 0x7F;
+  schedules[slot].repeatEveryDays  = 1;
+  schedules[slot].volumeMl         = 1.0f;
+  applyScheduleJson(slot, doc);
+  saveSchedules();
+  updateNextDoseTime();
+  sendJson(201, scheduleToJson(slot));
+}
+
+// Dynamic routes: PUT/DELETE /api/schedules/{id}, POST /api/schedules/{id}/toggle
+void handleNotFound() {
+  if (server.method() == HTTP_OPTIONS) {
+    addCORSHeaders();
+    server.send(204);
+    return;
+  }
+  String path = server.uri();
+
+  // PUT /api/schedules/{id}
+  if (server.method() == HTTP_PUT && path.startsWith("/api/schedules/")) {
+    String idStr = path.substring(15);
+    if (idStr.indexOf('/') < 0) {
+      int id = idStr.toInt();
+      if (id < 0 || id >= MAX_SCHEDULES || !schedules[id].used) { sendJson(404, "{\"error\":\"not found\"}"); return; }
+      StaticJsonDocument<256> doc;
+      if (deserializeJson(doc, server.arg("plain"))) { sendJson(400, "{\"error\":\"bad json\"}"); return; }
+      applyScheduleJson(id, doc);
+      saveSchedules();
+      updateNextDoseTime();
+      sendJson(200, scheduleToJson(id));
+      return;
+    }
+  }
+
+  // DELETE /api/schedules/{id}
+  if (server.method() == HTTP_DELETE && path.startsWith("/api/schedules/")) {
+    String idStr = path.substring(15);
+    if (idStr.indexOf('/') < 0) {
+      int id = idStr.toInt();
+      if (id < 0 || id >= MAX_SCHEDULES || !schedules[id].used) { sendJson(404, "{\"error\":\"not found\"}"); return; }
+      schedules[id].used    = false;
+      schedules[id].enabled = false;
+      saveSchedules();
+      updateNextDoseTime();
+      sendJson(200, "{\"ok\":true}");
+      return;
+    }
+  }
+
+  // POST /api/schedules/{id}/toggle
+  if (server.method() == HTTP_POST && path.startsWith("/api/schedules/") && path.endsWith("/toggle")) {
+    String mid = path.substring(15, path.length() - 7);
+    int id = mid.toInt();
+    if (id < 0 || id >= MAX_SCHEDULES || !schedules[id].used) { sendJson(404, "{\"error\":\"not found\"}"); return; }
+    StaticJsonDocument<32> doc;
+    bool newEnabled;
+    if (deserializeJson(doc, server.arg("plain")) || !doc.containsKey("enabled")) {
+      newEnabled = !schedules[id].enabled;
+    } else {
+      newEnabled = doc["enabled"].as<bool>();
+    }
+    schedules[id].enabled = newEnabled;
+    saveSchedules();
+    updateNextDoseTime();
+    sendJson(200, scheduleToJson(id));
+    return;
+  }
+
+  sendJson(404, "{\"error\":\"not found\"}");
+}
+
+// ── Ініціалізація ─────────────────────────────────────────────
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== PD Stepper V1.1 + OLED SSD1306 ===");
+
+  // Піни
+  for (uint8_t p : {PIN_STEP, PIN_DIR, PIN_TMC_EN, PIN_MS1, PIN_MS2,
+                    PIN_SPREAD, PIN_LED1, PIN_LED2}) {
+    pinMode(p, OUTPUT); digitalWrite(p, LOW);
+  }
+  digitalWrite(PIN_TMC_EN, HIGH);  // вимкнено при старті
+  for (uint8_t p : {PIN_BUT1, PIN_BUT2, PIN_BUT3}) pinMode(p, INPUT_PULLUP);
+  pinMode(PIN_DIAG, INPUT);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  // I2C
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);  // 400 kHz — і OLED, і AS5600 підтримують
+
+  // OLED ініціалізація
+  if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("[ERR] OLED не знайдено! Перевірте J5 підключення та адресу 0x3C");
+    // Продовжуємо без дисплею
+  } else {
+    Serial.println("[OK] OLED SSD1306 128x64 @ 0x3C");
+    oled.clearDisplay();
+    oled.setTextColor(WHITE);
+
+    // Splash screen
+    oled.setTextSize(1);
+    oled.setCursor(16, 8);  oled.print("PD STEPPER V1.1");
+    oled.setCursor(22, 20); oled.print("DOSING SYSTEM");
+    oled.drawRect(10, 2, 108, 34, WHITE);
+    oled.setCursor(0, 40);  oled.print("OLED: SSD1306 128x64");
+    oled.setCursor(0, 50);  oled.print("I2C:  0x3C  IO20/21");
+    oled.setCursor(0, 58);  oled.print("TMC2209  AS5600  ESP32");
+    oled.display();
+    delay(1800);
+    applyBrightness(cfg.oledBrightness);
+  }
+
+  // NVS
+  prefs.begin("pdoled", false);
+  loadConfig();
+  loadSchedules();
+  updateNextDoseTime();
+
+  // USB PD
+  setPDVoltage(cfg.pdVoltage);
+  delay(300);
+
+  // TMC2209 UART
+  TMCSerial.begin(TMC_BAUD, SERIAL_8N1, PIN_PDN_UART, PIN_PDN_UART);
+  delay(100);
+  driver.begin();
+  driver.toff(5);
+  driver.blank_time(24);
+  driver.rms_current(cfg.rmsCurrent);
+  driver.microsteps(cfg.microstepping);
+  driver.en_spreadCycle(!cfg.stealthChop);
+  driver.pwm_autoscale(true);
+  driver.TCOOLTHRS(0xFFFFF);
+  // MS1/MS2 апаратно
+  digitalWrite(PIN_MS1, (cfg.microstepping == 2 || cfg.microstepping == 16) ? HIGH : LOW);
+  digitalWrite(PIN_MS2, (cfg.microstepping == 4 || cfg.microstepping == 16) ? HIGH : LOW);
+  Serial.printf("[TMC] %umA 1/%u %s\n", cfg.rmsCurrent, cfg.microstepping,
+                cfg.stealthChop ? "Stealth" : "Spread");
+
+  // WiFi
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("[WiFi]");
+  // Показуємо прогрес на OLED під час підключення
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setCursor(0, 0); oled.print("WiFi connecting...");
+  oled.display();
+
+  for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) {
+    delay(500); Serial.print(".");
+    // Анімація на OLED
+    oled.fillRect(0, 12, 128, 8, BLACK);
+    drawProgressBar(0, 12, 128, 8, i / 30.0f);
+    oled.setCursor(0, 24); oled.print(WiFi.SSID());
+    oled.display();
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[WiFi] IP: " + WiFi.localIP().toString());
+    configTime(UTC_OFFSET, 0, NTP_SERVER);
+    delay(1500);
+    struct tm ti;
+    if (getLocalTime(&ti, 3000)) {
+      clkH = ti.tm_hour; clkM = ti.tm_min; clkS = ti.tm_sec;
+      Serial.printf("[NTP] %02d:%02d:%02d\n", clkH, clkM, clkS);
+    }
+    // Показуємо IP на OLED
+    oled.clearDisplay();
+    oled.setTextSize(1);
+    oled.setCursor(0, 0);  oled.print("WiFi OK");
+    oled.setCursor(0, 12); oled.print(WiFi.localIP().toString());
+    oled.setCursor(0, 24); oled.print("open in browser");
+    oled.display();
+    delay(1500);
+  } else {
+    Serial.println("\n[WiFi] не підключено");
+    oled.clearDisplay();
+    oled.setCursor(0, 0); oled.print("WiFi failed");
+    oled.setCursor(0, 12); oled.print("no network");
+    oled.display();
+    delay(800);
+  }
+
+  // Веб-маршрути — старий HTML UI (зворотна сумісність)
+  server.on("/",       HTTP_GET,  handleRoot);
+  server.on("/dose",   HTTP_POST, handleDose);
+  server.on("/stop",   HTTP_POST, handleStop);
+  server.on("/reset",  HTTP_POST, handleReset);
+  server.on("/screen", HTTP_GET,  handleScreenSwitch);
+  server.on("/api",    HTTP_GET,  handleApi);
+
+  // Веб-маршрути — REST API v2 (Flutter)
+  server.on("/api/status",              HTTP_GET,  handleApiStatus);
+  server.on("/api/dose/start",          HTTP_POST, handleApiDoseStart);
+  server.on("/api/dose/stop",           HTTP_POST, handleApiDoseStop);
+  server.on("/api/calibrate/start",     HTTP_POST, handleApiCalibrateStart);
+  server.on("/api/calibrate/set",       HTTP_POST, handleApiCalibrateSet);
+  server.on("/api/schedules",           HTTP_GET,  handleApiSchedulesGet);
+  server.on("/api/schedules",           HTTP_POST, handleApiSchedulesPost);
+  server.on("/api/device/info",         HTTP_GET,  handleApiDeviceInfo);
+  server.on("/api/device/reset_liquid", HTTP_POST, handleApiResetLiquid);
+  server.onNotFound(handleNotFound);
+
+  server.begin();
+
+  clkBase = millis();
+  Serial.println("[OK] Система готова! FW " FW_VERSION);
+  screenDirty = true;
+}
+
+// ── Головний цикл ─────────────────────────────────────────────
+void loop() {
+  uint32_t now = millis();
+
+  // Кроки помпи
+  pumpTick();
+
+  // Збереження після завершення дози (поза pumpTick щоб не блокувати)
+  if (pendingSave) { pendingSave = false; saveConfig(); }
+
+  // Веб-сервер
+  server.handleClient();
+
+  // Оновлення часу та аптайму
+  static uint32_t lastClkUpd = 0;
+  if (now - lastClkUpd >= 1000) {
+    lastClkUpd = now;
+    updateClock();
+    stats.uptimeSec++;
+    screenDirty = true;  // час змінився — перемалювати
+  }
+
+  // Анімація помпи
+  if (pump.running && now - pumpAnimMs > 100) {
+    pumpAnimMs = now;
+    pumpAnimFrame = (pumpAnimFrame + 1) % 12;
+    screenDirty = true;
+  }
+
+  // Fault екран — завжди брудний (мерехтить рамка)
+  if (motorFault) screenDirty = true;
+
+  // Оновлення дисплею з обмеженням fps
+  // Fault — 10fps, помпа — 15fps, норма — 5fps
+  uint32_t minRefreshMs = motorFault ? 100 : (pump.running ? 66 : 200);
+  if (screenDirty && now - lastDrawMs >= minRefreshMs) {
+    lastDrawMs = now;
+    drawOLED();
+  }
+
+  // Датчики кожні 2 сек
+  static uint32_t lastSens = 0;
+  if (now - lastSens >= 2000) {
+    lastSens = now;
+    readSensors();
+    screenDirty = true;
+  }
+
+  // NTP ресинх кожні 6 годин
+  static uint32_t lastNTP = 0;
+  if (WiFi.status() == WL_CONNECTED && now - lastNTP > 21600000UL) {
+    lastNTP = now;
+    struct tm ti;
+    if (getLocalTime(&ti, 2000)) {
+      clkH = ti.tm_hour; clkM = ti.tm_min; clkS = ti.tm_sec;
+    }
+  }
+
+  // Автозбереження кожні 10 хв
+  static uint32_t lastSave = 0;
+  if (now - lastSave >= 600000UL) {
+    lastSave = now;
+    saveConfig();
+  }
+
+  // Перевірка розкладів кожну хвилину
+  static uint8_t lastSchMin = 255;
+  if (clkS == 0 && clkM != lastSchMin) {
+    lastSchMin = clkM;
+    checkSchedules();
+  }
+
+  // ── Кнопки ──────────────────────────────────────────────
+  BtnEv ev1 = readBtn(btn1);
+  BtnEv ev2 = readBtn(btn2);
+  BtnEv ev3 = readBtn(btn3);
+
+  // BUT1 коротко — наступний екран
+  if (ev1 == EV_SHORT) {
+    if (!motorFault) {
+      currentScreen = (currentScreen + 1) % NUM_SCREENS;
+      screenEnterMs = now;
+      screenDirty   = true;
+      Serial.printf("[BTN1] Екран %d\n", currentScreen);
+    }
+  }
+  // BUT1 довго — ручна доза (перша з розкладу або 2мл)
+  if (ev1 == EV_LONG && !pump.running && !motorFault) {
+    startDose(2.0f);
+    currentScreen = 1;  // перейти на екран дози
+    screenDirty   = true;
+  }
+
+  // BUT2 коротко — скинути несправність АБО попередній екран
+  if (ev2 == EV_SHORT) {
+    if (motorFault) {
+      motorFault = false; faultReason = "";
+      currentScreen = 0;
+      digitalWrite(PIN_LED2, LOW);
+      screenDirty = true;
+      Serial.println("[BTN2] Fault reset");
+    } else {
+      // Попередній екран
+      currentScreen = (currentScreen + NUM_SCREENS - 1) % NUM_SCREENS;
+      screenDirty   = true;
+    }
+  }
+  // BUT2 довго — стоп помпи
+  if (ev2 == EV_LONG && pump.running) {
+    stopPump();
+    screenDirty = true;
+  }
+
+  // BUT3 коротко — змінити яскравість OLED
+  if (ev3 == EV_SHORT) {
+    cfg.oledBrightness = (cfg.oledBrightness + 1) % 3;
+    applyBrightness(cfg.oledBrightness);
+    Serial.printf("[BTN3] OLED brightness: %d\n", cfg.oledBrightness);
+  }
+  // BUT3 довго — скинути лічильник Hall
+  if (ev3 == EV_LONG) {
+    // Скидання через статичну змінну в drawScreenHall()
+    // (спрощення — перезапуск програми скидає)
+    Serial.println("[BTN3] Hall counter reset (requires restart)");
+  }
+
+  // LED1 — синій: мерехтить під час помпи
+  static uint32_t ledMs = 0;
+  static bool ledSt = false;
+  if (pump.running && now - ledMs > 200) {
+    ledMs = now; ledSt = !ledSt;
+    digitalWrite(PIN_LED1, ledSt);
+  } else if (!pump.running) {
+    digitalWrite(PIN_LED1, LOW);
+  }
+}
